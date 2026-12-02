@@ -211,3 +211,18 @@ describe('renderPlan：遮盖写 0、时长不变', () => {
     expect(() => renderPlan(plan, new Int16Array(10))).toThrow(/不一致/);
   });
 });
+
+describe('静音区间贴边', () => {
+  it('静音终点等于录音终点时不漏掉最后一个样点', () => {
+    const plan = buildExportPlan(
+      {
+        clips: [{ id: 'a', sourceStartMs: 900, sourceEndMs: 1000 }],
+        mutes: [{ id: 'm', person: '甲', startMs: 950, endMs: 1000 }],
+      },
+      source,
+    );
+    expect(plan.muteSpans).toEqual([{ startSample: msToSamples(950, SR), endSample: SR }]);
+    const out = renderPlan(plan, ramp(SR));
+    expect(out[out.length - 1]).toBe(0);
+  });
+});

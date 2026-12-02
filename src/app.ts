@@ -4,6 +4,7 @@ import { loadSourceFile, type LoadedSource } from './audio';
 import {
   EditError,
   buildExportPlan,
+  buildMuteSpans,
   countMutedSamples,
   planDurationMs,
   validateSourceRange,
@@ -12,9 +13,12 @@ import {
   type ExportPlan,
   type MuteRange,
   type PlanSource,
+  type SampleSpan,
 } from './model';
 import { ExportController, type ExportState } from './exportController';
 import { renderPlanToWavAsync } from './render';
+import { PreviewEngine, type PreviewContextFactory, type PreviewTick } from './preview';
+import { msToSamples } from './wav';
 import { clear, el } from './dom';
 import {
   formatBytes,
@@ -55,7 +59,10 @@ export class App {
   private lastPublishedRevision: number | null = null;
   /** 自动化自测用的额外停顿钩子；正常运行时为 null。 */
   static renderDelayMs: number | null = null;
-  private preview: { clipId: string; endMs: number } | null = null;
+  /** 自动化自测可替换的 Web Audio 构造器；正常运行时为 null。 */
+  static previewContextFactory: PreviewContextFactory | null = null;
+  private previewClipId: string | null = null;
+  private previewEngine!: PreviewEngine;
   private peakGeneration = 0;
 
   private exportCtl = new ExportController();
@@ -70,7 +77,9 @@ export class App {
   private axisStart!: HTMLElement;
   private axisEnd!: HTMLElement;
   private hoverReadout!: HTMLElement;
-  private audio!: HTMLAudioElement;
+  private previewStatus!: HTMLElement;
+  private previewPlayAll!: HTMLButtonElement;
+  private previewJump!: HTMLButtonElement;
   private selectionStartInput!: HTMLInputElement;
   private selectionEndInput!: HTMLInputElement;
   private selectionInfo!: HTMLElement;
@@ -136,17 +145,7 @@ export class App {
     const timelineWrap = el('div', { class: 'timeline-wrap' }, this.canvas);
     this.axisStart = el('span', { text: '0:00.000' });
     this.axisEnd = el('span', { text: '—' });
-    this.hoverReadout = el('span', { class: 'mono tiny faint', text: '在波形上拖动可框选区间，单击可定位试听' });
-    this.audio = el('audio', { controls: true, preload: 'metadata' });
-    this.audio.addEventListener('timeupdate', () => {
-      this.timeline?.setPlayhead(this.audio.currentTime * 1000);
-    });
-    this.audio.addEventListener('play', () => {
-      if (!this.preview) this.timeline?.setHighlight(null);
-      this.startPlayheadLoop();
-    });
-    this.audio.addEventListener('pause', () => this.stopPlayheadLoop());
-    this.audio.addEventListener('ended', () => this.stopPlayheadLoop());
+    this.hoverReadout = el('span', { class: 'mono tiny faint', text: '在波形上拖动可框选区间，单击定位播放头' });
 
     this.selectionStartInput = el('input', { type: 'number', step: '1', min: '0', placeholder: '起点 ms', 'data-testid': 'selection-start' });
     this.selectionEndInput = el('input', { type: 'number', step: '1', min: '0', placeholder: '终点 ms', 'data-testid': 'selection-end' });
@@ -190,10 +189,30 @@ export class App {
       ),
       timelineBody,
     );
+    const previewBody = el('div', { class: 'row', style: 'align-items:center;gap:10px;margin-top:8px' });
+    this.previewStatus = el('span', {
+      class: 'tiny faint',
+      text: '选段卡片的「试听」按源样点播放该段；整段试听按下方成片顺序播放。',
+    });    this.previewPlayAll = el('button', {
+      class: 'small',
+      text: '试听整段',
+      'data-testid': 'preview-all',
+      onclick: () => void this.togglePreviewAll(),
+    });
+    this.previewPlayAll.disabled = true;
+    this.previewJump = el('button', {
+      class: 'small',
+      text: '⏹ 停止试听',
+      'data-testid': 'preview-stop',
+      onclick: () => this.stopPreview(),
+    });
+    this.previewJump.disabled = true;
+    previewBody.append(this.previewPlayAll, this.previewJump, this.previewStatus);
+
     timelineBody.append(
       timelineWrap,
       el('div', { class: 'timeline-axis' }, this.axisStart, this.hoverReadout, this.axisEnd),
-      this.audio,
+      previewBody,
       selectionRow,
     );
     this.timelinePanel = timelinePanel;
@@ -266,12 +285,22 @@ export class App {
       onSelectRange: (start, end) => this.setSelection(start, end),
       onSeek: (ms) => this.seekTo(ms),
       onHover: (ms) => {
-        this.hoverReadout.textContent = ms === null ? '在波形上拖动可框选区间，单击可定位试听' : `${formatMsValue(ms)} ms · ${formatDurationMs(ms)}`;
+        this.hoverReadout.textContent = ms === null ? '在波形上拖动可框选区间，单击定位播放头' : `${formatMsValue(ms)} ms · ${formatDurationMs(ms)}`;
       },
     });
 
     this.selectionStartInput.addEventListener('change', () => this.normalizeSelectionInputs());
     this.selectionEndInput.addEventListener('change', () => this.normalizeSelectionInputs());
+
+    const contextFactory = App.previewContextFactory;
+    this.previewEngine = new PreviewEngine({
+      sampleRate: 44100,
+      sourceSamples: new Int16Array(0),
+      createContext: contextFactory ?? undefined,
+      onPosition: this.onPreviewPosition,
+      onEnded: this.onPreviewEnded,
+      onError: (message) => this.onPreviewError(message),
+    });
 
     // 规格区支持直接拖入新文件；只注册一次，避免重复渲染后叠加监听。
     this.sourceBody.addEventListener('dragover', (event) => event.preventDefault());
@@ -292,6 +321,7 @@ export class App {
     this.renderMutes();
     this.renderExportSummary();
     this.syncTimeline();
+    this.syncPreviewButtons();
     this.badgeEl.textContent = this.source
       ? `${this.source.fileName} · ${(this.source.sampleRate / 1000).toFixed(1)} kHz`
       : '未载入录音';
@@ -359,6 +389,9 @@ export class App {
           spec('声道 / 位深', '单声道 · PCM16'),
           spec('时长', formatDurationMs(source.durationMs)),
           spec('样点总数', formatNumber(source.samples.length)),
+          spec('data 块', source.streamedDataChunkCount > 0
+            ? `${source.dataChunkCount} 个（其中 ${source.streamedDataChunkCount} 个长度为 0/0xFFFFFFFF，已按文件末尾读取）`
+            : `${source.dataChunkCount} 个`),
           spec('文件大小', formatBytes(source.fileSize)),
         ),
         el(
@@ -472,7 +505,7 @@ export class App {
       }
 
       const count = rangeCounts.get(`${clip.sourceStartMs}|${clip.sourceEndMs}`) ?? 1;
-      const isPreviewing = this.preview?.clipId === clip.id;
+    const isPreviewing = this.previewClipId === clip.id && this.previewEngine.isPlaying;
 
       const card = el(
         'div',
@@ -487,7 +520,8 @@ export class App {
           el('button', {
             class: 'small',
             text: isPreviewing ? '停止' : '试听',
-            title: '从本段起点试听原声，到终点自动停止',
+            title: '从本段起点试听该段原声，到终点自动停止',
+            'data-testid': 'preview-clip',
             onclick: () => this.previewClip(clip),
           }),
           el('button', {
@@ -795,54 +829,154 @@ export class App {
 
   private seekTo(ms: number): void {
     if (!this.source) return;
-    this.audio.currentTime = Math.min(this.source.durationMs, Math.max(0, ms)) / 1000;
-    this.timeline?.setPlayhead(ms);
+    const clamped = Math.min(this.source.durationMs, Math.max(0, ms));
+    this.timeline?.setPlayhead(clamped);
+    this.previewStatus.textContent = `播放头 ${formatMsValue(clamped)} ms · 试听请用选段「试听」或「试听整段」`;
   }
 
+  /** 源毫秒区间 → 源样点区间（与波形、导出同一套 floor 换算）。 */
+  private sourceSpanOf(startMs: number, endMs: number): SampleSpan {
+    if (!this.source) throw new EditError('尚未载入录音。');
+    return validateSourceRange(startMs, endMs, planSourceOf(this.source));
+  }
+
+  /** 播放一段源样点区间；`clipId` 用于高亮对应选段卡片。 */
+  private playSourceSpan(span: SampleSpan, clipId: string | null, startSample = span.startSample): Promise<void> {
+    if (!this.source) return Promise.resolve();
+    this.previewClipId = clipId;
+    this.timeline?.setHighlight(clipId);
+    this.syncPreviewButtons();
+    this.renderClips();
+    const startOutput = Math.max(0, startSample - span.startSample);
+    return this.startPreview([span], this.muteSpansForSpan(span.startSample, span.endSample), startOutput);
+  }
+
+  /** 用当前源样点重建试听引擎并开始播放。 */
+  private async startPreview(
+    slices: SampleSpan[],
+    muteSpans: SampleSpan[],
+    startOutput: number,
+  ): Promise<void> {
+    if (!this.source) return;
+    try {
+      // 换源/改稿后重播前，先停掉旧引擎，避免两路调度叠加。
+      this.previewEngine?.stop();
+      this.previewEngine = new PreviewEngine({
+        sampleRate: this.source.sampleRate,
+        sourceSamples: this.source.samples,
+        createContext: App.previewContextFactory ?? undefined,
+        onPosition: this.onPreviewPosition,
+        onEnded: this.onPreviewEnded,
+        onError: (message) => this.onPreviewError(message),
+      });
+      await this.previewEngine.play(slices, muteSpans, startOutput);
+    } catch (error) {
+      this.onPreviewError(error);
+    }
+    this.syncPreviewButtons();
+  }
+
+  /** 只保留与给定源区间相交的静音区间（试听单段时使用）。 */
+  private muteSpansForSpan(startSample: number, endSample: number): SampleSpan[] {
+    if (!this.source) return [];
+    // 这里不能借 buildExportPlan：剪稿可能为空，静音试听不应受选段约束。
+    return buildMuteSpans(this.doc.mutes, planSourceOf(this.source))
+      .filter((m) => m.endSample > startSample && m.startSample < endSample)
+      .map((m) => ({ startSample: Math.max(m.startSample, startSample), endSample: Math.min(m.endSample, endSample) }));
+  }
+
+  /** 选段卡片上的「试听」：只播这一段原声（仍按该段覆盖的静音区间写 0）。 */
   private previewClip(clip: Clip): void {
     if (!this.source) return;
-    if (this.preview?.clipId === clip.id) {
-      this.audio.pause();
-      this.preview = null;
-      this.timeline?.setHighlight(null);
-      this.renderClips();
+    if (this.previewClipId === clip.id && this.previewEngine.isPlaying) {
+      this.stopPreview();
       return;
     }
-    validateSourceRange(clip.sourceStartMs, clip.sourceEndMs, planSourceOf(this.source));
-    this.preview = { clipId: clip.id, endMs: clip.sourceEndMs };
-    this.timeline?.setHighlight(clip.id);
-    this.audio.currentTime = clip.sourceStartMs / 1000;
-    this.audio.play().catch(() => {
-      this.preview = null;
-      this.timeline?.setHighlight(null);
-      this.setFlash('warn', '浏览器不允许自动播放，请点播放器上的播放键。');
-    });
+    let span: SampleSpan;
+    try {
+      span = this.sourceSpanOf(clip.sourceStartMs, clip.sourceEndMs);
+    } catch (error) {
+      this.setFlash('error', error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.renderClips();
+    void this.playSourceSpan(span, clip.id);
+  }
+
+  /** 「试听整段」：按剪稿顺序（含复用）播放成片，`fromMs` 为输出时间轴上的位置。 */
+  private async previewWholeDoc(fromMs = 0): Promise<void> {
+    if (!this.source) return;
+    let plan: ExportPlan;
+    try {
+      plan = buildExportPlan(this.doc, planSourceOf(this.source));
+    } catch (error) {
+      this.setFlash('error', error instanceof Error ? error.message : String(error));
+      return;
+    }
+    this.previewClipId = null;
+    this.timeline?.setHighlight(null);
+    const startOutput = Math.min(plan.totalSamples - 1, Math.max(0, msToSamples(fromMs, plan.sampleRate)));
+    this.syncPreviewButtons();
+    // 整段试听包含复用与遮盖，静音区间已折算进 plan.muteSpans。
+    await this.startPreview(plan.segments, plan.muteSpans, startOutput);
+  }
+
+  private togglePreviewAll(): void {
+    if (this.previewEngine.isPlaying) {
+      this.stopPreview();
+      return;
+    }
+    if (this.doc.clips.length === 0) {
+      this.setFlash('warn', '剪稿为空：请先加入选段，或用选段卡片上的「试听」试听单段原声。');
+      return;
+    }
+    void this.previewWholeDoc();
+  }
+
+  private onPreviewPosition = (tick: PreviewTick): void => {
+    if (!this.source) return;
+    // 整段试听时，播放头映射回源录音（按当前段的位置）；
+    // 单段试听时源样点即波形位置。
+    const ms = tick.sourceSample === null ? 0 : (tick.sourceSample / this.source.sampleRate) * 1000;
+    this.timeline?.setPlayhead(ms);
+    const totalMs = (tick.totalSamples / this.source.sampleRate) * 1000;
+    const doneMs = (tick.outputSample / this.source.sampleRate) * 1000;
+    this.previewStatus.textContent = `试听中 ${formatDurationMs(doneMs)} / ${formatDurationMs(totalMs)}`;
+  };
+
+  private onPreviewEnded = (): void => {
+    this.previewClipId = null;
+    this.timeline?.setHighlight(null);
+    this.timeline?.setPlayhead(0);
+    this.previewStatus.textContent = '试听结束。';
+    this.syncPreviewButtons();
+    this.renderClips();
+  };
+
+  private onPreviewError = (error: unknown): void => {
+    this.previewClipId = null;
+    this.timeline?.setHighlight(null);
+    this.previewStatus.textContent = '试听不可用。';
+    this.syncPreviewButtons();
+    this.renderClips();
+    this.setFlash('warn', `无法试听：${error instanceof Error ? error.message : String(error)}`);
+  };
+
+  private stopPreview(): void {
+    this.previewEngine.stop();
+    this.previewClipId = null;
+    this.timeline?.setHighlight(null);
+    this.previewStatus.textContent = '已停止试听。';
+    this.syncPreviewButtons();
     this.renderClips();
   }
 
-  private playheadRaf = 0;
-
-  /** 播放期间的播放头刷新与「试听到段尾自动停止」。 */
-  private startPlayheadLoop(): void {
-    this.stopPlayheadLoop();
-    const tick = () => {
-      const ms = this.audio.currentTime * 1000;
-      this.timeline?.setPlayhead(ms);
-      if (this.preview && ms >= this.preview.endMs) {
-        this.audio.pause();
-        this.preview = null;
-        this.timeline?.setHighlight(null);
-        this.renderClips();
-        return;
-      }
-      this.playheadRaf = requestAnimationFrame(tick);
-    };
-    this.playheadRaf = requestAnimationFrame(tick);
-  }
-
-  private stopPlayheadLoop(): void {
-    if (this.playheadRaf) cancelAnimationFrame(this.playheadRaf);
-    this.playheadRaf = 0;
+  private syncPreviewButtons(): void {
+    const playing = this.previewEngine.isPlaying;
+    this.previewPlayAll.textContent = playing ? '停止整段试听' : '试听整段';
+    this.previewJump.disabled = !playing;
+    this.previewPlayAll.disabled = !this.source || this.doc.clips.length === 0;
+    if (playing) this.previewPlayAll.disabled = false;
   }
 
   /* ============================ 载入 ============================ */
@@ -851,18 +985,19 @@ export class App {
     this.setFlash('', '正在读取录音…');
     this.peakGeneration += 1;
     const gen = this.peakGeneration;
+    this.stopPreview();
     try {
       const loaded = await loadSourceFile(file);
       if (gen !== this.peakGeneration) return;
-      if (this.source) URL.revokeObjectURL(this.source.audioUrl);
       this.source = loaded;
       this.peaks = null;
       this.doc = { clips: [], mutes: [] };
       this.selection = null;
-      this.preview = null;
       this.lastPublishedRevision = null;
       this.exportCtl.notifyDocChanged();
-      this.audio.src = loaded.audioUrl;
+      this.previewStatus.textContent = loaded.streamedDataChunkCount > 0
+        ? `末尾 data 块长度占位，已按实际文件末尾取 ${formatNumber(loaded.samples.length)} 个完整样点。`
+        : '选段卡片的「试听」按源样点播放该段；整段试听按下方成片顺序播放。';
       this.selectionStartInput.value = '';
       this.selectionEndInput.value = '';
       this.mutePersonInput.value = '';
@@ -874,22 +1009,48 @@ export class App {
       if (gen !== this.peakGeneration) return;
       this.peaks = peaks;
       this.syncTimeline();
-      this.setFlash('ok', `已载入「${loaded.fileName}」：${formatDurationMs(loaded.durationMs)}，${formatNumber(loaded.sampleRate)} Hz，单声道 PCM16。`);
+      this.setFlash('ok', this.loadedSummary(loaded));
     } catch (error) {
       if (gen !== this.peakGeneration) return;
+      // 载入失败：保留原有录音、剪稿和已生成的下载入口。
+      this.syncPreviewButtons();
       this.setFlash('error', error instanceof Error ? error.message : String(error));
     }
+  }
+
+  /** 载入成功提示；data 块异常时说明实际采用了多少样点。 */
+  private loadedSummary(loaded: LoadedSource): string {
+    const base = `已载入「${loaded.fileName}」：${formatDurationMs(loaded.durationMs)}，${formatNumber(loaded.sampleRate)} Hz，单声道 PCM16，${formatNumber(loaded.samples.length)} 样点（${loaded.dataChunkCount} 个 data 块）。`;
+    const notes: string[] = [];
+    if (loaded.streamedDataChunkCount > 0) {
+      notes.push(`有 ${loaded.streamedDataChunkCount} 个 data 块把长度写成 0 或 0xFFFFFFFF，已按文件末尾读取`);
+    }
+    if (loaded.ignoredPartialBytes > 0) {
+      notes.push(`已跳过 ${loaded.ignoredPartialBytes} 个不完整的样点字节`);
+    }
+    return notes.length > 0 ? `${base} ${notes.join('；')}。` : base;
   }
 
   /* ============================ 剪稿操作 ============================ */
 
   private commitDoc(next: EditDoc): void {
+    const clipsChanged = JSON.stringify(next.clips) !== JSON.stringify(this.doc.clips);
     this.doc = next;
     this.exportCtl.notifyDocChanged();
+    if (this.previewEngine.isPlaying) {
+      if (clipsChanged) {
+        // 选段/顺序变了，旧的播放内容已不对应当前剪稿，直接停掉。
+        this.stopPreview();
+      } else if (this.source) {
+        // 只改了静音区间：播放不中断，后续块立即按新遮盖播放。
+        this.previewEngine.setMuteSpans(buildMuteSpans(next.mutes, planSourceOf(this.source)));
+      }
+    }
     this.renderClips();
     this.renderMutes();
     this.renderExportBody();
     this.syncTimeline();
+    this.syncPreviewButtons();
   }
 
   private addClipFromSelection(): void {

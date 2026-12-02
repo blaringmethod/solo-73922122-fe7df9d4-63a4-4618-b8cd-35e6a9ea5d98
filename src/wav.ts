@@ -40,11 +40,39 @@ interface FormatChunk {
   bitsPerSample: number;
 }
 
+/** 一个 data 块在文件中的可读区间（不含块头）。 */
+export interface WavDataChunk {
+  /** 块体在文件中的起始字节 */
+  bodyOffset: number;
+  /** 实际可读的块体字节数；流式长度块按文件末尾截取 */
+  byteLength: number;
+  /** 声明长度为 0 或 0xFFFFFFFF：从块体一直读到文件末尾 */
+  toEndOfFile: boolean;
+  /** 头部声明的长度 */
+  declaredSize: number;
+}
+
+/** 只扫描 WAV 块结构、不复制音频数据的解析结果。 */
+export interface WavLayout {
+  sampleRate: number;
+  sampleCount: number;
+  durationMs: number;
+  dataChunks: WavDataChunk[];
+  /** data 块之后无法再解析的残余字节（块头不完整或填充） */
+  trailingBytes: number;
+}
+
+const STREAMING_SIZE = 0xffffffff;
+
 /**
- * 解析 PCM WAV 文件。仅接受 16-bit / 单声道 / 44.1k 或 48k，
- * 且所有数据块中的样点都完整可读。
+ * 扫描 RIFF/WAVE 块结构并校验载入约束，不做样点复制。
+ *
+ * data 块规则：
+ *  - 多个已知长度的 data 块按文件顺序拼接，块与块之间的元数据/填充一律跳过；
+ *  - 声明长度为 0 或 0xFFFFFFFF 时视为流式长度，从块体读到文件末尾；
+ *  - 每个块内只取完整样点（偶数个字节），奇数字节不跨块拼接。
  */
-export function parseWav(buffer: ArrayBuffer): ParsedWav {
+export function scanWav(buffer: ArrayBuffer): WavLayout {
   if (buffer.byteLength < 12) {
     throw new WavFormatError('文件太小，不是有效的 WAV。');
   }
@@ -54,29 +82,46 @@ export function parseWav(buffer: ArrayBuffer): ParsedWav {
   }
 
   let fmt: FormatChunk | null = null;
-  const dataChunks: Uint8Array[] = [];
+  const dataChunks: WavDataChunk[] = [];
   let offset = 12;
+  // RIFF 头声明的大小可能同样不可靠（流式写入），一律以实际文件长度为准。
   while (offset + 8 <= buffer.byteLength) {
     const id = fourCC(view, offset);
     const size = view.getUint32(offset + 4, true);
-    const bodyStart = offset + 8;
-    const available = buffer.byteLength - bodyStart;
-    const bodyEnd = bodyStart + Math.min(size, available);
+    const bodyOffset = offset + 8;
+    const available = buffer.byteLength - bodyOffset;
 
     if (id === 'fmt ') {
       if (size < 16) throw new WavFormatError('fmt 块长度异常。');
+      if (bodyOffset + 16 > buffer.byteLength) throw new WavFormatError('fmt 块不完整，文件可能被截断。');
       fmt = {
-        audioFormat: view.getUint16(bodyStart, true),
-        channels: view.getUint16(bodyStart + 2, true),
-        sampleRate: view.getUint32(bodyStart + 4, true),
-        bitsPerSample: view.getUint16(bodyStart + 14, true),
+        audioFormat: view.getUint16(bodyOffset, true),
+        channels: view.getUint16(bodyOffset + 2, true),
+        sampleRate: view.getUint32(bodyOffset + 4, true),
+        bitsPerSample: view.getUint16(bodyOffset + 14, true),
       };
     } else if (id === 'data') {
-      // 有些文件把 data 长度写成 0 或 0xFFFFFFFF（流式写入），按实际剩余字节读取。
-      dataChunks.push(new Uint8Array(buffer, bodyStart, bodyEnd - bodyStart));
+      const toEndOfFile = size === 0 || size === STREAMING_SIZE;
+      // 长度不可信时读到文件末尾；已知长度但文件提前结束时，只读到实际末尾。
+      const bodyLength = toEndOfFile ? available : Math.min(size, available);
+      dataChunks.push({
+        bodyOffset,
+        byteLength: Math.max(0, bodyLength),
+        toEndOfFile,
+        declaredSize: size,
+      });
+      if (toEndOfFile) {
+        offset = buffer.byteLength;
+        break;
+      }
+    } else if (size === STREAMING_SIZE) {
+      // 非 data 块不可能合法地声明 0xFFFFFFFF；此处已不是可信的块结构，
+      // 继续按声明长度跳过会把 after-data 元数据误当成块头，直接停在这里。
+      offset = buffer.byteLength;
+      break;
     }
-    // RIFF 块按偶数字节对齐
-    offset = bodyStart + size + (size % 2);
+    // 已知长度的块按声明长度跳过（含块间元数据与奇数长度的填充字节）。
+    offset = bodyOffset + size + (size % 2);
   }
 
   if (!fmt) throw new WavFormatError('缺少 fmt 块。');
@@ -95,30 +140,79 @@ export function parseWav(buffer: ArrayBuffer): ParsedWav {
     );
   }
 
-  const totalBytes = dataChunks.reduce((n, c) => n + c.length, 0);
-  // 只取完整的 2 字节样本，尾部半截字节忽略
-  const totalSamples = Math.floor(totalBytes / 2);
-  if (totalSamples > MAX_SAMPLES) {
+  // 每个 data 块分别向下取整为完整样点，绝不把上一块的半截字节与下一块拼起来。
+  const sampleCount = dataChunks.reduce((n, c) => n + Math.floor(c.byteLength / 2), 0);
+  if (sampleCount === 0) {
+    const zeroLengthToEnd = dataChunks.some((c) => c.toEndOfFile && c.byteLength === 0);
+    throw new WavFormatError(
+      zeroLengthToEnd
+        ? '末尾 data 块长度为 0（或 0xFFFFFFFF），但其后没有可读的音频数据；没有完整样点，无法载入。'
+        : 'data 块中没有完整样点（不足 2 字节或文件被截断），无法载入。',
+    );
+  }
+  if (sampleCount > MAX_SAMPLES) {
     throw new WavFormatError('录音超过 1 小时上限。');
   }
-  const durationSeconds = totalSamples / fmt.sampleRate;
+  const durationSeconds = sampleCount / fmt.sampleRate;
   if (durationSeconds > MAX_DURATION_SECONDS + 1 / fmt.sampleRate) {
     throw new WavFormatError('录音超过 1 小时上限。');
-  }
-  const samples = new Int16Array(totalSamples);
-  let out = 0;
-  for (const chunk of dataChunks) {
-    const count = Math.floor(chunk.length / 2);
-    const chunkView = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    for (let i = 0; i < count; i++) {
-      samples[out++] = chunkView.getInt16(i * 2, true);
-    }
   }
 
   return {
     sampleRate: fmt.sampleRate,
+    sampleCount,
+    durationMs: durationSeconds * 1000,
+    dataChunks,
+    trailingBytes: buffer.byteLength > offset ? buffer.byteLength - offset : 0,
+  };
+}
+
+/** 按扫描结果复制出连续的单声道 PCM16 样点。 */
+export function readWavSamples(buffer: ArrayBuffer, layout: WavLayout): Int16Array {
+  const samples = new Int16Array(layout.sampleCount);
+  const hostIsLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+  const view = new DataView(buffer);
+  let out = 0;
+  for (const chunk of layout.dataChunks) {
+    const count = Math.floor(chunk.byteLength / 2);
+    if (count === 0) continue;
+    let aligned = false;
+    if (hostIsLittleEndian && chunk.bodyOffset % 2 === 0) {
+      try {
+        // 小端且对齐时直接按 16 位视图复制（不额外分配字节缓冲）。
+        samples.set(new Int16Array(buffer, chunk.bodyOffset, count), out);
+        aligned = true;
+      } catch {
+        aligned = false;
+      }
+    }
+    if (!aligned) {
+      for (let i = 0; i < count; i++) samples[out + i] = view.getInt16(chunk.bodyOffset + i * 2, true);
+    }
+    out += count;
+  }
+  return samples;
+}
+
+/**
+ * 解析 PCM WAV 文件。仅接受 16-bit / 单声道 / 44.1k 或 48k，
+ * 且所有数据块中的样点都完整可读。
+ */
+export function parseWav(buffer: ArrayBuffer): ParsedWav {
+  const layout = scanWav(buffer);
+  let samples: Int16Array;
+  try {
+    samples = readWavSamples(buffer, layout);
+  } catch (error) {
+    if (error instanceof RangeError) {
+      throw new WavFormatError('无法为这段录音分配样点内存，请关闭其他页面后重试。');
+    }
+    throw error;
+  }
+  return {
+    sampleRate: layout.sampleRate,
     samples,
-    durationMs: (samples.length / fmt.sampleRate) * 1000,
+    durationMs: layout.durationMs,
   };
 }
 

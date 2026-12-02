@@ -103,7 +103,10 @@ export function muteToSpan(mute: MuteRange, source: PlanSource): SampleSpan | nu
     throw new EditError('静音区间终点超出录音时长。');
   }
   const startSample = clamp(msToSamples(mute.startMs, source.sampleRate), 0, source.lengthSamples);
-  const endSample = clamp(msToSamples(mute.endMs, source.sampleRate), 0, source.lengthSamples);
+  // 终点贴着录音末尾时与选段一致，取到最后一个样点。
+  const endSample = mute.endMs >= source.durationMs - EPSILON_MS
+    ? source.lengthSamples
+    : clamp(msToSamples(mute.endMs, source.sampleRate), 0, source.lengthSamples);
   if (endSample <= startSample) return null;
   return { startSample, endSample };
 }
@@ -120,6 +123,16 @@ function mergeSpans(spans: SampleSpan[]): SampleSpan[] {
     }
   }
   return merged;
+}
+
+/** 只把静音区间换算、排序合并为源样点区间（不依赖剪稿选段）。 */
+export function buildMuteSpans(mutes: readonly MuteRange[], source: PlanSource): SampleSpan[] {
+  const spans: SampleSpan[] = [];
+  for (const mute of mutes) {
+    const span = muteToSpan(mute, source);
+    if (span) spans.push(span);
+  }
+  return mergeSpans(spans);
 }
 
 /**
@@ -139,19 +152,13 @@ export function buildExportPlan(doc: EditDoc, source: PlanSource): ExportPlan {
   }
   if (totalSamples <= 0) throw new EditError('成片长度为 0。');
 
-  const muteSpans: SampleSpan[] = [];
-  for (const mute of doc.mutes) {
-    const span = muteToSpan(mute, source);
-    if (span) muteSpans.push(span);
-  }
-
   return {
     sampleRate: source.sampleRate,
     sourceLengthSamples: source.lengthSamples,
     sourceDurationMs: source.durationMs,
     totalSamples,
     segments,
-    muteSpans: mergeSpans(muteSpans),
+    muteSpans: buildMuteSpans(doc.mutes, source),
     clipCount: doc.clips.length,
   };
 }

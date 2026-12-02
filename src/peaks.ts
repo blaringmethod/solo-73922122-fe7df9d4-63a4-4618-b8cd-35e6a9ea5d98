@@ -63,7 +63,7 @@ export async function computePeaks(
     }
     scanned = end;
     sinceYield += end - start;
-    if (sinceYield >= 8_000_000) {
+    if (sinceYield >= 2_000_000) {
       sinceYield = 0;
       onProgress?.(scanned, length);
       await yieldToHost();

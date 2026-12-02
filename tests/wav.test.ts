@@ -136,3 +136,132 @@ describe('parseWav', () => {
     expect(view.getUint32(40, true)).toBe(200);
   });
 });
+
+/** 手工拼装若干 WAV 块，data 长度可任意伪造。 */
+function buildWav(chunks: { id: string; body?: Uint8Array; declaredSize?: number; pad?: boolean }[], opts: {
+  sampleRate?: number;
+  riffSize?: number;
+  trailing?: Uint8Array;
+} = {}): ArrayBuffer {
+  const { sampleRate = 44100, trailing } = opts;
+  const fmtBody = new Uint8Array(16);
+  const fmtView = new DataView(fmtBody.buffer);
+  fmtView.setUint16(0, 1, true);
+  fmtView.setUint16(2, 1, true);
+  fmtView.setUint32(4, sampleRate, true);
+  fmtView.setUint32(8, sampleRate * 2, true);
+  fmtView.setUint16(12, 2, true);
+  fmtView.setUint16(14, 16, true);
+
+  const parts: Uint8Array[] = [];
+  const push = (id: string, body: Uint8Array, declaredSize: number, pad = true) => {
+    const head = new Uint8Array(8);
+    for (let i = 0; i < 4; i++) head[i] = id.charCodeAt(i);
+    new DataView(head.buffer).setUint32(4, declaredSize, true);
+    parts.push(head, body);
+    // 流式长度块读到文件末尾，其后不应再有填充；已知长度的奇数块补 1 字节对齐。
+    const streaming = declaredSize === 0 || declaredSize === 0xffffffff;
+    if (pad && !streaming && body.length % 2 === 1) parts.push(new Uint8Array(1));
+  };
+  push('fmt ', fmtBody, 16);
+  for (const chunk of chunks) {
+    const body = chunk.body ?? new Uint8Array(0);
+    push(chunk.id, body, chunk.declaredSize ?? body.length, chunk.pad ?? true);
+  }
+  if (trailing) parts.push(trailing);
+
+  const size = 12 + parts.reduce((n, p) => n + p.length, 0);
+  const buffer = new ArrayBuffer(size);
+  const view = new DataView(buffer);
+  const str = (o: number, s: string) => [...s].forEach((c, i) => view.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF');
+  view.setUint32(4, opts.riffSize ?? size - 8, true);
+  str(8, 'WAVE');
+  let offset = 12;
+  for (const part of parts) {
+    new Uint8Array(buffer, offset, part.length).set(part);
+    offset += part.length;
+  }
+  return buffer;
+}
+
+function pcm(...values: number[]): Uint8Array {
+  const bytes = new Uint8Array(values.length * 2);
+  const view = new DataView(bytes.buffer);
+  values.forEach((v, i) => view.setInt16(i * 2, v, true));
+  return bytes;
+}
+
+describe('data 块长度占位与多块拼接', () => {
+  it('data 长度为 0 时从块体读到文件末尾', () => {
+    const buffer = buildWav([{ id: 'data', body: pcm(100, 200, 300, 400), declaredSize: 0 }]);
+    const parsed = parseWav(buffer);
+    expect(Array.from(parsed.samples)).toEqual([100, 200, 300, 400]);
+    expect(parsed.durationMs).toBeCloseTo((4 / 44100) * 1000, 9);
+  });
+
+  it('data 长度为 0xFFFFFFFF 时从块体读到文件末尾', () => {
+    const buffer = buildWav([{ id: 'data', body: pcm(-1, -2, 5), declaredSize: 0xffffffff }]);
+    const parsed = parseWav(buffer);
+    expect(Array.from(parsed.samples)).toEqual([-1, -2, 5]);
+  });
+
+  it('末尾占位 data 块只取完整样点，尾部半截字节忽略', () => {
+    const body = new Uint8Array(pcm(7, 8, 9).length + 1);
+    body.set(pcm(7, 8, 9));
+    body[body.length - 1] = 0x7f;
+    const parsed = parseWav(buildWav([{ id: 'data', body, declaredSize: 0 }]));
+    expect(Array.from(parsed.samples)).toEqual([7, 8, 9]);
+  });
+
+  it('末尾 data 块长度 0 且没有音频数据：给出原因而不是 0 秒', () => {
+    const empty = parseEmpty();
+    expect(() => parseWav(empty)).toThrow(WavFormatError);
+    expect(() => parseWav(empty)).toThrow(/没有可读的音频数据/);
+  });
+
+  it('末尾 data 块长度 0 且只有一个半截字节：拒绝', () => {
+    const buffer = buildWav([{ id: 'data', body: new Uint8Array([0x12]), declaredSize: 0 }]);
+    expect(() => parseWav(buffer)).toThrow(/没有完整样点|不足 2 字节/);
+  });
+
+  it('多个已知长度的 data 块按文件顺序拼接，跳过块间元数据', () => {
+    const buffer = buildWav([
+      { id: 'data', body: pcm(1, 2) },
+      { id: 'LIST', body: new Uint8Array([9, 9, 9, 9, 9]) }, // 奇数字节，后面有填充
+      { id: 'data', body: pcm(3, 4, 5) },
+    ]);
+    const parsed = parseWav(buffer);
+    expect(Array.from(parsed.samples)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('奇数长度的 data 块内的半截字节不与下一块拼成样点', () => {
+    const odd = new Uint8Array([0x01, 0x00, 0x02]); // 1 个完整样点 + 半截字节
+    const buffer = buildWav([
+      { id: 'data', body: odd },
+      { id: 'data', body: pcm(9, 10) },
+    ]);
+    const parsed = parseWav(buffer);
+    // 不是 [1, 0x0200...] 之类跨块拼接，而是 1 个 + 2 个完整样点
+    expect(Array.from(parsed.samples)).toEqual([1, 9, 10]);
+  });
+
+  it('占位长度块忽略 RIFF 头声明的错误文件长度', () => {
+    const buffer = buildWav([{ id: 'data', body: pcm(1, 2, 3), declaredSize: 0 }], {
+      riffSize: 0xffffffff,
+    });
+    expect(Array.from(parseWav(buffer).samples)).toEqual([1, 2, 3]);
+  });
+
+  it('已知长度但文件被截断：只读到实际末尾', () => {
+    const body = pcm(1, 2, 3, 4);
+    const buffer = buildWav([{ id: 'data', body, declaredSize: 8 }]);
+    const cut = new Uint8Array(buffer, 0, buffer.byteLength - 4);
+    expect(Array.from(parseWav(cut.slice().buffer).samples)).toEqual([1, 2]);
+  });
+});
+
+function parseEmpty(): ArrayBuffer {
+  // 先构造一个 0 字节 data 块，再砍掉它后面的所有内容。
+  return buildWav([{ id: 'data', body: new Uint8Array(0), declaredSize: 0 }]);
+}

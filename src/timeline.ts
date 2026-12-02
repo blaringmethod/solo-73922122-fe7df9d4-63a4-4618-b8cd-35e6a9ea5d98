@@ -9,7 +9,7 @@ export interface TimelineOptions {
   peaks: Peaks;
   /** 拖动选择完成时回调（毫秒，已排序） */
   onSelectRange: (startMs: number, endMs: number) => void;
-  /** 单击空白处定位试听播放位置 */
+  /** 单击空白处定位播放头 */
   onSeek: (ms: number) => void;
   /** 悬停读数 */
   onHover?: (ms: number | null) => void;
@@ -29,7 +29,7 @@ const SELECTION_FILL = 'rgba(106, 169, 255, 0.18)';
  * 源录音时间轴。横轴映射整段录音，支持：
  *  - 波形与静音区间叠加显示
  *  - 拖动框选一个毫秒区间（交给编辑器加入选段）
- *  - 单击定位试听
+ *  - 单击定位播放头
  *  - 显示当前选段在源录音上的位置与播放头
  */
 export class Timeline {

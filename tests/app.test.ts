@@ -328,3 +328,235 @@ describe('整页流程', () => {
     expect(root.querySelector('[data-testid="download"]')).toBeNull();
   });
 });
+
+/** 手工拼装 WAV，data 块长度可以写成 0 / 0xFFFFFFFF，可选多个 data 块。 */
+function makeRawWav(chunks: { id: string; body?: Uint8Array; declaredSize?: number }[]): ArrayBuffer {
+  const fmtBody = new Uint8Array(16);
+  const fmtView = new DataView(fmtBody.buffer);
+  fmtView.setUint16(0, 1, true);
+  fmtView.setUint16(2, 1, true);
+  fmtView.setUint32(4, 44100, true);
+  fmtView.setUint32(8, 88200, true);
+  fmtView.setUint16(12, 2, true);
+  fmtView.setUint16(14, 16, true);
+  const parts: Uint8Array[] = [];
+  const push = (id: string, body: Uint8Array, declared: number) => {
+    const head = new Uint8Array(8);
+    for (let i = 0; i < 4; i++) head[i] = id.charCodeAt(i);
+    new DataView(head.buffer).setUint32(4, declared, true);
+    parts.push(head, body);
+    const known = declared !== 0 && declared !== 0xffffffff;
+    if (known && body.length % 2 === 1) parts.push(new Uint8Array(1));
+  };
+  push('fmt ', fmtBody, 16);
+  for (const chunk of chunks) {
+    const body = chunk.body ?? new Uint8Array(0);
+    push(chunk.id, body, chunk.declaredSize ?? body.length);
+  }
+  const size = 12 + parts.reduce((n, p) => n + p.length, 0);
+  const buffer = new ArrayBuffer(size);
+  const view = new DataView(buffer);
+  const str = (o: number, s: string) => [...s].forEach((c, i) => view.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF');
+  view.setUint32(4, size - 8, true);
+  str(8, 'WAVE');
+  let offset = 12;
+  for (const part of parts) {
+    new Uint8Array(buffer, offset, part.length).set(part);
+    offset += part.length;
+  }
+  return buffer;
+}
+
+function pcmBytes(values: number[]): Uint8Array {
+  const bytes = new Uint8Array(values.length * 2);
+  const view = new DataView(bytes.buffer);
+  values.forEach((v, i) => view.setInt16(i * 2, v, true));
+  return bytes;
+}
+
+class RecordingContext {
+  currentTime = 0;
+  destination = {};
+  buffers: Float32Array[] = [];
+  createBuffer(_channels: number, length: number): { duration: number; getChannelData: () => Float32Array; copyToChannel: (src: Float32Array) => void } {
+    const data = new Float32Array(length);
+    return {
+      duration: length / 44100,
+      getChannelData: () => data,
+      copyToChannel: (src: Float32Array) => data.set(src),
+    };
+  }
+  createBufferSource() {
+    const ctx = this;
+    const node = {
+      buffer: null as null | { getChannelData: (channel?: number) => Float32Array },
+      onended: null as null | (() => void),
+      connect: () => node,
+      start: (_when?: number) => {
+        if (node.buffer) ctx.buffers.push(new Float32Array(node.buffer.getChannelData(0)));
+      },
+      stop: () => {},
+    };
+    return node;
+  }
+  resume() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
+}
+
+describe('data 长度占位与跨块试听', () => {
+  it('末尾 data 块长度写成 0：显示实际时长、可加入选段并导出', async () => {
+    const app = await mountApp();
+    const root = document.querySelector<HTMLElement>('#app')!;
+    const values = Array.from({ length: 4410 }, (_, i) => i + 1);
+    await loadFile(root, testFile(makeRawWav([{ id: 'data', body: pcmBytes(values), declaredSize: 0 }])));
+
+    // 不再显示 0 秒：100 ms = 4410 样点
+    expect(app.getSnapshot().source?.samples.length).toBe(4410);
+    expect(app.getSnapshot().source?.durationMs).toBeCloseTo(100, 6);
+    expect(root.textContent).toContain('长度为 0/0xFFFFFFFF');
+    expect(root.textContent).toContain('100 ms');
+
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-start"]')!, '0');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-end"]')!, '100');
+    click('[data-testid="add-clip"]');
+    await waitFor(() => root.textContent?.includes('已加入第 1 段'));
+
+    click('[data-testid="generate"]');
+    const link = await waitFor(() => root.querySelector<HTMLAnchorElement>('[data-testid="download"]'));
+    const parsed = await readDownloadedWav(link.href, blobMap);
+    expect(parsed.samples.length).toBe(4410);
+    expect(parsed.samples[0]).toBe(1);
+  });
+
+  it('跨 data 块试听：试听缓冲按文件顺序取完整样点，与导出结果一致', async () => {
+    const app = await mountApp();
+    const root = document.querySelector<HTMLElement>('#app')!;
+    // 第一块已知长度 4 字节；中间 LIST 元数据；第二块长度 0xFFFFFFFF 读到末尾。
+    const buffer = makeRawWav([
+      { id: 'data', body: pcmBytes([10, 20]) },
+      { id: 'LIST', body: new Uint8Array([1, 2, 3]) },
+      { id: 'data', body: pcmBytes([30, 40, 50]), declaredSize: 0xffffffff },
+    ]);
+    await loadFile(root, testFile(buffer));
+    expect(app.getSnapshot().source?.samples.length).toBe(5);
+
+    const { App } = await import('../src/app');
+    const ctx = new RecordingContext();
+    App.previewContextFactory = () => ctx as never;
+
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-start"]')!, '0');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-end"]')!, '0.113379');
+    click('[data-testid="add-clip"]');
+    await waitFor(() => root.textContent?.includes('已加入第 1 段'));
+
+    // 点选段卡片上的「试听」
+    const previewBtn = root.querySelector<HTMLButtonElement>('[data-testid="preview-clip"]')!;
+    previewBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await waitFor(() => ctx.buffers.length > 0);
+
+    const played = ctx.buffers.flatMap((b) => Array.from(b));
+    expect(played.length).toBeGreaterThanOrEqual(5);
+    expect(played.slice(0, 5).map((v) => Math.round(v * 32768))).toEqual([10, 20, 30, 40, 50]);
+
+    click('[data-testid="preview-stop"]');
+
+    click('[data-testid="generate"]');
+    const link = await waitFor(() => root.querySelector<HTMLAnchorElement>('[data-testid="download"]'));
+    const parsed = await readDownloadedWav(link.href, blobMap);
+    expect(Array.from(parsed.samples)).toEqual([10, 20, 30, 40, 50]);
+  });
+
+  it('没有完整样点时提示原因，并保留原录音、剪稿与下载入口', async () => {
+    const app = await mountApp();
+    const root = document.querySelector<HTMLElement>('#app')!;
+    await loadFile(root, testFile(makeWav(500)));
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-start"]')!, '0');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-end"]')!, '100');
+    click('[data-testid="add-clip"]');
+    await waitFor(() => root.textContent?.includes('已加入第 1 段'));
+    click('[data-testid="generate"]');
+    const link = await waitFor(() => root.querySelector<HTMLAnchorElement>('[data-testid="download"]'));
+    const url = link.href;
+
+    // 载入一个 data 长度为 0 且没有任何音频字节的文件
+    await loadFile(root, testFile(makeRawWav([{ id: 'data', body: new Uint8Array(0), declaredSize: 0 }]), '空.wav')).catch(() => {});
+    await waitFor(() => root.textContent?.includes('没有可读的音频数据'));
+
+    const snap = app.getSnapshot();
+    expect(snap.source?.fileName).toBe('访谈.wav');
+    expect(snap.source?.samples.length).toBe(22050);
+    expect(snap.doc.clips).toHaveLength(1);
+    expect(snap.exportState.downloadUrl).toBe(url);
+    expect(root.querySelector('[data-testid="download"]')).not.toBeNull();
+  });
+});
+
+describe('试听整段：静音与导出同口径', () => {
+  it('试听整段按剪稿顺序播放，复用段与静音遮盖都与导出一致', async () => {
+    const app = await mountApp();
+    const root = document.querySelector<HTMLElement>('#app')!;
+    await loadFile(root, testFile(makeWav(1000)));
+
+    const { App } = await import('../src/app');
+    const ctx = new RecordingContext();
+    App.previewContextFactory = () => ctx as never;
+
+    // 选段 0–100ms，复用一次
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-start"]')!, '0');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="selection-end"]')!, '100');
+    click('[data-testid="add-clip"]');
+    await waitFor(() => root.textContent?.includes('已加入第 1 段'));
+    click('[data-testid="duplicate-clip"]');
+    await waitFor(() => app.getSnapshot().doc.clips.length === 2);
+
+    // 静音 20–40ms（落在源区间内）
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="mute-person"]')!, '张三');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="mute-start"]')!, '20');
+    setValue(root.querySelector<HTMLInputElement>('[data-testid="mute-end"]')!, '40');
+    click('[data-testid="add-mute"]');
+    await waitFor(() => root.textContent?.includes('已添加「张三」'));
+
+    click('[data-testid="preview-all"]');
+    await waitFor(() => ctx.buffers.length > 0);
+
+    // 100ms = 4410 样点，两段共 8820；遮盖 20–40ms 对应相对 882–1764。
+    const played = ctx.buffers.flatMap((b) => Array.from(b));
+    expect(played.length).toBeGreaterThanOrEqual(8820);
+    const muteStart = Math.floor((20 * 44100) / 1000);
+    const muteEnd = Math.floor((40 * 44100) / 1000);
+    for (let i = muteStart; i < muteEnd; i++) {
+      expect(played[i]).toBe(0);
+      expect(played[4410 + i]).toBe(0);
+    }
+    // 遮盖外首个样点来自源 0ms（值 1）
+    expect(Math.round(played[0] * 32768)).toBe(1);
+    expect(Math.round(played[4410] * 32768)).toBe(1);
+
+    click('[data-testid="preview-stop"]');
+    // 停掉后按钮回到可试听态，页面仍可继续生成。
+    expect(app.getSnapshot().exportState.phase).toBe('idle');
+    click('[data-testid="generate"]');
+    const link = await waitFor(() => root.querySelector<HTMLAnchorElement>('[data-testid="download"]'));
+    const parsed = await readDownloadedWav(link.href, blobMap);
+    expect(parsed.samples.length).toBe(8820);
+    for (let i = muteStart; i < muteEnd; i++) expect(parsed.samples[i]).toBe(0);
+  });
+
+  it('试听为空剪稿时提示，而不是播放无内容', async () => {
+    await mountApp();
+    const root = document.querySelector<HTMLElement>('#app')!;
+    await loadFile(root, testFile(makeWav(500)));
+    const { App } = await import('../src/app');
+    const ctx = new RecordingContext();
+    App.previewContextFactory = () => ctx as never;
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="preview-all"]')!;
+    // 空剪稿时按钮禁用；直接触发回调也无音频可播。
+    expect(btn.disabled).toBe(true);
+    expect(ctx.buffers).toHaveLength(0);
+  });
+});
